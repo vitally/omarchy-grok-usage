@@ -28,15 +28,6 @@ omarchy plugin add https://github.com/vitally/omarchy-grok-usage.git --enable
 Left-click the robot head. A Grok chip appears once the first write lands.
 The mark is the stock robot glyph: this plugin does not ship panel chrome.
 
-If you previously enabled this plugin as a bar-widget clone of
-`omarchy.agents`, remove it and add it again so the stock widget comes back
-and this service is enabled on its own:
-
-```sh
-omarchy plugin remove vt.grok-usage
-omarchy plugin add https://github.com/vitally/omarchy-grok-usage.git --enable
-```
-
 ## Usage
 
 The stock Agents panel is unchanged: left-click opens it, `r` refreshes

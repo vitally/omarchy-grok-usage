@@ -1,21 +1,15 @@
 #!/usr/bin/env node
-// Collect Grok usage into one display-ready JSON record for omarchy.agents.
+// Collect Grok subscription usage into one display-ready JSON record for
+// omarchy.agents. Limits and plan come from the same CLI-proxy billing
+// endpoints Grok Build uses for /usage. Local session files are not read.
 //
-// JavaScript port of the Python collector that shipped with
-// calmasacow/omarchy-grok-usage. Same record contract, same security rules:
-//
-//   - Local stats come from $GROK_HOME/sessions (default ~/.grok/sessions),
-//     billed tokens on updates.jsonl turn_completed rows.
-//   - Limits and plan come from the same CLI-proxy billing/settings endpoints
-//     Grok uses for /usage, on https://cli-chat-proxy.grok.com only.
-//   - Every file read is O_NOFOLLOW + O_NONBLOCK, regular files only, with a
-//     size cap, so a planted symlink / FIFO / huge file never lands here.
+//   - Authenticated requests stay on https://cli-chat-proxy.grok.com and
+//     refuse cross-origin redirects so the Grok token is never forwarded.
+//   - Auth and cache reads are O_NOFOLLOW + O_NONBLOCK, regular files only,
+//     with a size cap.
 //   - Writes go through an exclusive temp file, fsync, then rename.
-//   - Authenticated requests refuse cross-origin redirects so the Grok token
-//     is never forwarded off the billing host.
 //
-// No npm dependencies: Node built-ins only. Run under `node` from QML, or
-// directly for debugging (./scripts/omarchy-agent-usage-grok.js).
+// No npm dependencies: Node built-ins only.
 "use strict";
 
 const fs = require("fs");
@@ -32,8 +26,6 @@ const BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
 const SETTINGS_URL = "https://cli-chat-proxy.grok.com/v1/settings";
 const TOKEN_AUTH = "xai-grok-cli";
 const PROBE_MIN_INTERVAL_SECONDS = 15;
-const SCAN_REUSE_SECONDS = 20;
-const LIMITS_ONLY_REUSE_SECONDS = 900;
 const MAX_AUTH_BYTES = 64 * 1024;
 const MAX_VERSION_BYTES = 8 * 1024;
 const MAX_CACHE_BYTES = 256 * 1024;
@@ -42,20 +34,10 @@ const MAX_SNAPSHOT_BYTES = 256 * 1024;
 const MAX_DEFAULT_AGENT_BYTES = 256;
 const MAX_REMOTE_BYTES = 1024 * 1024;
 const MAX_STDOUT_BYTES = 1024 * 1024;
-const MAX_SESSION_FILES = 400;
-const MAX_JSONL_BYTES = 4 * 1024 * 1024;
-const MAX_SUMMARY_BYTES = 64 * 1024;
 const MAX_USAGE_FILES = 16;
 const MAX_SNAPSHOT_FILES = 32;
 const AGENT_ID_MAX_LEN = 64;
 const MAX_REDIRECTS = 5;
-const CREDENTIAL_HEADERS = new Set([
-  "authorization",
-  "proxy-authorization",
-  "cookie",
-  "x-xai-token-auth",
-  "x-userid",
-]);
 
 // ------------------------------------------------------------------ URLs
 
@@ -345,7 +327,7 @@ async function fetchJson(url, headers, timeout) {
   throw new Error("too many redirects");
 }
 
-// ------------------------------------------------------------ session scan
+// ------------------------------------------------------------------ billing
 
 function clientVersion() {
   const data = readJsonObject(path.join(grokHome(), "version.json"), MAX_VERSION_BYTES);
@@ -356,25 +338,6 @@ function clientVersion() {
   return process.env.GROK_CLIENT_VERSION || "1.0.5";
 }
 
-function dateString(d) {
-  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
-}
-
-function localDateString() {
-  return dateString(new Date());
-}
-
-function recentDateStrings() {
-  const today = new Date();
-  const out = [];
-  for (let offset = 6; offset >= 0; offset--) {
-    out.push(dateString(new Date(today.getFullYear(), today.getMonth(), today.getDate() - offset)));
-  }
-  return out;
-}
-
-// ISO timestamps may be naive (UTC) or offset; both land in local time for
-// day bucketing, matching the Python `fromisoformat(...).astimezone().date()`.
 function parseIso(value) {
   const raw = String(value === null || value === undefined ? "" : value).trim();
   if (!raw) return null;
@@ -382,22 +345,6 @@ function parseIso(value) {
   if (!/[+-]\d{2}:?\d{2}$/.test(s)) s += "+00:00";
   const t = Date.parse(s);
   return Number.isNaN(t) ? null : new Date(t);
-}
-
-function localDateFromTimestamp(value) {
-  if (value === null || value === undefined) return localDateString();
-  if (typeof value === "number") {
-    try {
-      const ms = value > 10000000000 ? value : value * 1000;
-      return dateString(new Date(ms));
-    } catch {
-      return localDateString();
-    }
-  }
-  const raw = String(value).trim();
-  if (!raw) return localDateString();
-  const parsed = parseIso(raw);
-  return parsed ? dateString(parsed) : localDateString();
 }
 
 function number(value) {
@@ -409,23 +356,13 @@ function number(value) {
   }
 }
 
-function emptyBucket() {
-  return {
-    inputTokens: 0,
-    outputTokens: 0,
-    cacheReadInputTokens: 0,
-    cacheCreationInputTokens: 0,
-  };
-}
-
 function emptyStats() {
-  const recentDates = recentDateStrings();
   return {
     todayPrompts: 0,
     todaySessions: 0,
     todayTotalTokens: 0,
     todayTokensByModel: {},
-    recentDays: recentDates.map(function (day) { return { date: day, messageCount: 0 }; }),
+    recentDays: [],
     totalPrompts: 0,
     totalSessions: 0,
     activeDays: 0,
@@ -433,250 +370,6 @@ function emptyStats() {
     modelUsage: {},
   };
 }
-
-function sessionIsSubagent(sessionDir) {
-  for (const name of ["summary.json", "prompt_context.json"]) {
-    const data = readJsonObject(path.join(sessionDir, name), MAX_SUMMARY_BYTES);
-    if (!data) continue;
-    const info = data.info && typeof data.info === "object" ? data.info : {};
-    const candidates = [data.session_kind, data.sessionKind, data.kind, info.session_kind, info.sessionKind, info.kind];
-    for (const raw of candidates) {
-      const kind = String(raw === null || raw === undefined ? "" : raw).trim().toLowerCase();
-      if (kind.startsWith("subagent")) return true;
-    }
-  }
-  return false;
-}
-
-function turnUpdate(entry) {
-  const params = entry.params && typeof entry.params === "object" ? entry.params : {};
-  let update = params.update && typeof params.update === "object" ? params.update : {};
-  if (!update || Object.keys(update).length === 0) {
-    update = entry.update && typeof entry.update === "object" ? entry.update : {};
-  }
-  const kind = String(update.sessionUpdate || entry.event_name || "");
-  if (kind !== "turn_completed" && kind.indexOf("turn_completed") === -1) return null;
-  return update && Object.keys(update).length ? update : entry;
-}
-
-function promptIdOf(update, entry) {
-  const meta = entry._meta && typeof entry._meta === "object" ? entry._meta : {};
-  for (const raw of [update.prompt_id, update.promptId, meta.promptId, meta.prompt_id, entry.prompt_id]) {
-    const value = String(raw === null || raw === undefined ? "" : raw).trim();
-    if (value) return value;
-  }
-  return "";
-}
-
-function timestampOf(entry, update) {
-  const meta = entry._meta && typeof entry._meta === "object" ? entry._meta : {};
-  for (const raw of [entry.timestamp, meta.agentTimestampMs, update.timestamp, meta.turnStartMs]) {
-    if (raw !== null && raw !== undefined && raw !== "") return raw;
-  }
-  return null;
-}
-
-function usageOf(update, entry) {
-  for (const raw of [update.usage, entry.usage]) {
-    if (raw && typeof raw === "object" && !Array.isArray(raw) && Object.keys(raw).length) return raw;
-  }
-  const flatKeys = ["inputTokens", "outputTokens", "cachedReadTokens", "cacheCreationTokens", "input_tokens", "output_tokens"];
-  for (const key of flatKeys) if (key in update) return update;
-  return null;
-}
-
-function tokenPair(usage, keys) {
-  for (const key of keys) if (key in usage) return number(usage[key]);
-  return 0;
-}
-
-function splitUsage(usage) {
-  const rawInput = tokenPair(usage, ["inputTokens", "input_tokens"]);
-  const outputTokens = tokenPair(usage, ["outputTokens", "output_tokens"]);
-  const cacheRead = tokenPair(usage, ["cachedReadTokens", "cacheReadInputTokens", "cache_read_tokens", "cache_read_input_tokens"]);
-  const cacheWrite = tokenPair(usage, ["cacheCreationTokens", "cacheCreationInputTokens", "cache_creation_tokens", "cache_creation_input_tokens"]);
-  const inputTokens = Math.max(0, rawInput - cacheRead);
-  return [inputTokens, outputTokens, cacheRead, cacheWrite];
-}
-
-function modelRows(usage) {
-  const nested = usage.modelUsage || usage.model_usage;
-  if (nested && typeof nested === "object" && !Array.isArray(nested) && Object.keys(nested).length) {
-    const rows = [];
-    for (const name of Object.keys(nested)) {
-      const bucket = nested[name];
-      if (bucket && typeof bucket === "object" && !Array.isArray(bucket)) rows.push([String(name || "grok"), bucket]);
-    }
-    if (rows.length) return rows;
-  }
-  const model = String(usage.model || usage.modelId || "grok-4.6-build");
-  return [[model ? model : "grok-4.6-build", usage]];
-}
-
-// Walk directories without following symlinks, mirroring
-// os.walk(followlinks=False) with the symlinked-dirnames prune.
-function walkSessionDirs(root, onDir) {
-  let lst;
-  try {
-    lst = fs.lstatSync(root);
-  } catch {
-    return;
-  }
-  if (!lst.isDirectory() || lst.isSymbolicLink()) return;
-  const stack = [root];
-  while (stack.length) {
-    const dir = stack.pop();
-    let entries;
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    if (onDir(dir, entries) === false) return;
-    for (const entry of entries) {
-      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-      stack.push(path.join(dir, entry.name));
-    }
-  }
-}
-
-function scanSessions(sessionsPath) {
-  const today = localDateString();
-  const recentDates = recentDateStrings();
-  const recent = {};
-  for (const day of recentDates) recent[day] = { date: day, messageCount: 0 };
-
-  const seen = new Set();
-  const sessions = new Set();
-  const activeDays = new Set();
-  const todaySessions = new Set();
-  const todayTokens = {};
-  const usageByModel = {};
-  let prompts = 0;
-  let todayPromptCount = 0;
-  let todayTokenTotal = 0;
-  let filesSeen = 0;
-
-  walkSessionDirs(sessionsPath, function (dir, entries) {
-    if (filesSeen > MAX_SESSION_FILES) return false;
-    let hasUpdates = false;
-    for (const entry of entries) {
-      if (entry.name === "updates.jsonl") { hasUpdates = true; break; }
-    }
-    if (!hasUpdates) return true;
-
-    const filePath = path.join(dir, "updates.jsonl");
-    let fileStat;
-    try {
-      fileStat = fs.lstatSync(filePath);
-    } catch {
-      return true;
-    }
-    if (fileStat.isSymbolicLink()) return true;
-    filesSeen++;
-    if (filesSeen > MAX_SESSION_FILES) return false;
-
-    const sessionKey = path.basename(dir);
-    if (sessionIsSubagent(dir)) return true;
-
-    let raw;
-    try {
-      raw = openRegular(filePath, MAX_JSONL_BYTES);
-    } catch (err) {
-      process.stderr.write("omarchy-agent-usage-grok: ignoring " + filePath + ": " + err.message + "\n");
-      return true;
-    }
-
-    try {
-      const lines = raw.toString("utf8").split("\n");
-      for (let lineNumber = 0; lineNumber < lines.length; lineNumber++) {
-        const line = lines[lineNumber];
-        if (line.indexOf("turn_completed") === -1) continue;
-        let entry;
-        try {
-          entry = JSON.parse(line);
-        } catch {
-          continue;
-        }
-        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-        const update = turnUpdate(entry);
-        if (update === null) continue;
-        const usage = usageOf(update, entry);
-        if (!usage || typeof usage !== "object" || Array.isArray(usage)) continue;
-
-        const promptId = promptIdOf(update, entry);
-        if (promptId.startsWith("task-completed")) continue;
-        const uniqueKey = promptId ? sessionKey + ":" + promptId : filePath + ":" + (lineNumber + 1);
-        if (seen.has(uniqueKey)) continue;
-        seen.add(uniqueKey);
-
-        const day = localDateFromTimestamp(timestampOf(entry, update));
-        let promptTotal = 0;
-        let counted = false;
-        for (const row of modelRows(usage)) {
-          const model = row[0];
-          const bucket = row[1];
-          const parts = splitUsage(bucket);
-          const inputTokens = parts[0];
-          const outputTokens = parts[1];
-          const cacheRead = parts[2];
-          const cacheWrite = parts[3];
-          const total = inputTokens + outputTokens + cacheRead + cacheWrite;
-          if (total <= 0) continue;
-          counted = true;
-          promptTotal += total;
-          let modelBucket = usageByModel[model];
-          if (!modelBucket) modelBucket = usageByModel[model] = emptyBucket();
-          modelBucket.inputTokens += inputTokens;
-          modelBucket.outputTokens += outputTokens;
-          modelBucket.cacheReadInputTokens += cacheRead;
-          modelBucket.cacheCreationInputTokens += cacheWrite;
-          if (day === today) todayTokens[model] = (todayTokens[model] || 0) + total;
-        }
-        if (!counted) continue;
-
-        sessions.add(sessionKey);
-        activeDays.add(day);
-        prompts++;
-        if (recent[day]) recent[day].messageCount += promptTotal;
-        if (day === today) {
-          todayPromptCount++;
-          todaySessions.add(sessionKey);
-          todayTokenTotal += promptTotal;
-        }
-      }
-    } catch (err) {
-      process.stderr.write("omarchy-agent-usage-grok: ignoring " + filePath + ": " + err.message + "\n");
-    }
-    return true;
-  });
-
-  return {
-    todayPrompts: todayPromptCount,
-    todaySessions: todaySessions.size,
-    todayTotalTokens: todayTokenTotal,
-    todayTokensByModel: todayTokens,
-    recentDays: recentDates.map(function (day) { return recent[day]; }),
-    modelUsage: usageByModel,
-    totalPrompts: prompts,
-    totalSessions: sessions.size,
-    activeDays: activeDays.size,
-    activeDates: Array.from(activeDays).sort(),
-  };
-}
-
-function cachedScan(sessionsPath, maxAgeSeconds) {
-  const cacheFile = path.join(cacheRoot(), "grok-scan.json");
-  const cached = readFreshJson(cacheFile, maxAgeSeconds);
-  if (cached !== null) return cached;
-  // No fcntl.flock in Node core; the shell runs one collector at a time and
-  // the scan is idempotent, so a concurrent run just recomputes the same data.
-  const summary = scanSessions(sessionsPath);
-  writeJson(cacheFile, summary);
-  return summary;
-}
-
-// ------------------------------------------------------------------ billing
 
 function oauthLogin() {
   const data = readJsonObject(path.join(grokHome(), "auth.json"), MAX_AUTH_BYTES);
@@ -748,7 +441,7 @@ function parseLimits(config) {
   const periodType = String((period || {}).type || "");
   const resetsAt = String((period || {}).end || config.billingPeriodEnd || "");
   const startsAt = String((period || {}).start || config.billingPeriodStart || "");
-  const label = periodType
+  let label = periodType
     ? periodLabel(periodType)
     : String(config.billingPeriodEnd || "").toLowerCase().indexOf("week") !== -1
       ? "Weekly"
@@ -958,9 +651,10 @@ function buildRecord(stats, limits) {
     id: AGENT_ID,
     name: AGENT_NAME,
     updatedAt: new Date().toISOString(),
-    ready: number(stats.totalPrompts) > 0 || (limits.limits && limits.limits.length > 0) || !!limits.balance,
-    hasLocalStats: true,
-    hasPromptStats: number(stats.totalPrompts) > 0,
+    ready: (limits.limits && limits.limits.length > 0) || !!limits.balance,
+    hasLocalStats: false,
+    hasPromptStats: false,
+    scope: "account",
     tierLabel: limits.tierLabel || "",
     usageStatusText: limits.usageStatusText || "",
     authHelpText: limits.authHelpText || "",
@@ -1075,7 +769,6 @@ function parseArgs(argv) {
     if (a === "--force") args.force = true;
     else if (a === "--limits-only") args.limitsOnly = true;
     else if (a === "--write") args.write = true;
-    else if (a === "--cache-seconds") args.cacheSeconds = parseFloat(argv[++i]);
     else if (a === "--load-json") args.loadJson = argv[++i];
     else if (a === "--load-text") args.loadText = argv[++i];
     else if (a === "--list-usage") args.listUsage = argv[++i];
@@ -1098,14 +791,8 @@ async function main() {
   if (args.listUsage !== undefined) return emitJson(listUsageRecords(args.listUsage));
   if (args.loadSnapshots !== undefined) return emitJson(loadSnapshots(args.loadSnapshots));
 
-  let scanAge;
-  if (args.force) scanAge = 0;
-  else if (args.limitsOnly) scanAge = LIMITS_ONLY_REUSE_SECONDS;
-  else scanAge = args.cacheSeconds !== undefined && !Number.isNaN(args.cacheSeconds) ? args.cacheSeconds : SCAN_REUSE_SECONDS;
-
-  const stats = cachedScan(path.join(grokHome(), "sessions"), scanAge);
   const limits = await collectLimits(!!args.force);
-  const record = buildRecord(stats, limits);
+  const record = buildRecord(emptyStats(), limits);
   if (args.write) writeJson(path.join(usageDir(), "grok.json"), record, 0o600);
   return emitJson(record);
 }
@@ -1138,19 +825,8 @@ module.exports = {
   resolveRedirect: resolveRedirect,
   grokHome: grokHome,
   parseIso: parseIso,
-  localDateFromTimestamp: localDateFromTimestamp,
   number: number,
-  emptyBucket: emptyBucket,
   emptyStats: emptyStats,
-  sessionIsSubagent: sessionIsSubagent,
-  turnUpdate: turnUpdate,
-  promptIdOf: promptIdOf,
-  timestampOf: timestampOf,
-  usageOf: usageOf,
-  splitUsage: splitUsage,
-  modelRows: modelRows,
-  scanSessions: scanSessions,
-  cachedScan: cachedScan,
   oauthLogin: oauthLogin,
   centValue: centValue,
   periodLabel: periodLabel,

@@ -1,97 +1,99 @@
 # Grok Usage
 
-Grok on the Omarchy agents panel. Opens on your default coding agent.
+Headless collector that writes a Grok tab for the stock Omarchy Agents widget.
 
 **ID:** `vt.grok-usage`
 **Author:** Vitally Tezhe
 **License:** MIT
 
-Stock Omarchy already shows Claude, Codex, and Fireworks on the robot-head
-Agents widget. This plugin is that same panel, plus:
+Stock Omarchy already shows Claude, Codex, and Fireworks. This plugin does not
+replace that widget. It runs in the background, writes
+`~/.local/state/omarchy/agents/usage/grok.json`, and the first-party panel
+picks the file up the same way it picks up any other agent record.
 
-- a **Grok** collector (SuperGrok weekly pool, plan name, local session stats)
-- the panel **opens on your default coding agent** (`omarchy default agent`)
-  instead of the first id alphabetically
-
-Enabling it replaces `omarchy.agents` in the bar. Removing it puts the stock
-widget back.
-
-This is a JavaScript port of
+The collector is a JavaScript port of
 [calmasacow/omarchy-grok-usage](https://github.com/calmasacow/omarchy-grok-usage).
-The collector is rewritten from Python to a dependency-free Node.js script
-(`scripts/omarchy-agent-usage-grok.js`); the panel QML is adapted from
-Omarchy's first-party Agents plugin. Unofficial. Not affiliated with xAI or
-Omarchy.
+Unofficial. Not affiliated with xAI or Omarchy.
 
 ## Install
 
 Grok Build must already be signed in (`grok login`), and a JavaScript runtime
-(`node` or `bun`) must be on the shell's `PATH`. The collector is a single
-dependency-free script that both runtimes execute unchanged; the plugin
-auto-detects which are installed and picks one.
+(`node` or `bun`) must be available to `omarchy-shell` — on `PATH`, or as a
+mise/user shim under `~/.local`. Leave `omarchy.agents` in the bar.
 
 ```sh
 omarchy plugin add https://github.com/vitally/omarchy-grok-usage.git --enable
 ```
 
-Left-click the robot head. The Grok chip should be selected if your default
-agent is `grok`.
+Left-click the robot head. A Grok chip appears once the first write lands.
+The mark is the stock robot glyph: this plugin does not ship panel chrome.
+
+If you previously enabled this plugin as a bar-widget clone of
+`omarchy.agents`, remove it and add it again so the stock widget comes back
+and this service is enabled on its own:
+
+```sh
+omarchy plugin remove vt.grok-usage
+omarchy plugin add https://github.com/vitally/omarchy-grok-usage.git --enable
+```
 
 ## Usage
 
-| Control | Action |
-|---------|--------|
-| Left-click | Open / close the usage panel |
-| Right-click | Launch the default coding agent |
-| Middle-click | Next subscription |
-| `h` / `l` | Switch subscription |
-| `r` or Enter | Refresh |
-| Esc | Close |
+The stock Agents panel is unchanged: left-click opens it, `r` refreshes
+Claude/Codex/Fireworks. Grok refreshes on this service's timer (15 minutes,
+matching the stock collectors) and once at shell start. A billing outage
+retries after 30 seconds.
 
-## Configure
+Force a Grok rewrite:
 
-| Setting | Type | Default | Description |
-|---------|------|---------|-------------|
-| `runtime` | enum | `auto` | Which runtime runs the Grok collector: `auto` (prefer node, fall back to bun), `node`, or `bun`. |
+```sh
+omarchy-shell vt.grok-usage refresh
+```
 
-The runtime is also selectable at the bottom of the usage panel
-(**Collector runtime**). If you pick `node` or `bun` and that runtime is
-later removed, the plugin silently falls back to whichever one remains
-(every refresh re-checks what is installed).
+Or run the collector yourself:
+
+```sh
+node scripts/omarchy-agent-usage-grok.js --write
+```
 
 ## Remove
 
 ```sh
 omarchy plugin remove vt.grok-usage
+rm -f "${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/agents/usage/grok.json"
 ```
+
+Removing the plugin stops writes; delete `grok.json` if you also want the
+tab gone.
 
 ## How it works
 
-The stock panel only *displays* JSON in `~/.local/state/omarchy/agents/usage/`.
-Packaged `omarchy-agent-usage-update` scans `$OMARCHY_PATH/bin`, so Grok cannot
-live there. This plugin runs `scripts/omarchy-agent-usage-grok.js` after each
-refresh and writes `grok.json`.
+`omarchy-agent-usage-update` only scans `$OMARCHY_PATH/bin`, so a Grok
+collector cannot live there. This service runs
+`scripts/omarchy-agent-usage-grok.js --write` and drops `grok.json` in the
+directory the stock panel already watches.
 
-The collector reads the login already in `~/.grok/auth.json` and asks the same
-CLI-proxy billing endpoints Grok Build uses for `/usage`. Authenticated
-requests stay on `cli-chat-proxy.grok.com` and refuse cross-origin redirects
-so the Grok token is not forwarded. Usage files are opened as regular files
-with a size cap (`O_NOFOLLOW`, `O_NONBLOCK`); QML never `FileView`-reads them.
-No tokens are stored in this repository.
+The collector reads `~/.grok/auth.json` and asks the same CLI-proxy billing
+endpoints Grok Build uses for `/usage`. That is the SuperGrok weekly pool,
+plan name, and prepaid balance — the same meters `/usage` shows. Session
+transcripts are not scanned, so the stock panel will not show tokens-by-day
+or tokens-by-model for Grok.
+
+Authenticated requests stay on `cli-chat-proxy.grok.com` and refuse
+cross-origin redirects. Auth and cache files are opened as regular files
+with a size cap (`O_NOFOLLOW`, `O_NONBLOCK`). No tokens are stored in this
+repository.
 
 | File | Role |
 |------|------|
-| `Panel.qml` | Bar icon + usage dashboard |
-| `Main.qml` | Discover records, refresh collectors, prefer default agent |
-| `Agent.qml` | Bounded read of one agent's record |
-| `scripts/omarchy-agent-usage-grok.js` | Session scan + SuperGrok billing probe |
+| `Service.qml` | Timer + runtime probe + collector process |
+| `scripts/omarchy-agent-usage-grok.js` | SuperGrok billing probe |
 
 ## Requirements
 
-- [Omarchy](https://omarchy.org/)
+- [Omarchy](https://omarchy.org/) with the stock Agents widget
 - Grok Build signed in (`grok login`)
-- `node` or `bun` (the collector is a dependency-free script that runs on
-  either; no npm dependencies)
+- `node` or `bun` (dependency-free script; no npm packages)
 
 ## Tests
 
@@ -101,5 +103,4 @@ node test/collector.test.js
 
 ## License
 
-MIT. Panel QML is adapted from Omarchy's first-party Agents plugin; the
-collector is a JavaScript port of `calmasacow/omarchy-grok-usage`.
+MIT. The collector is a JavaScript port of `calmasacow/omarchy-grok-usage`.

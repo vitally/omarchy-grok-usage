@@ -1,8 +1,6 @@
 #!/usr/bin/env node
-// Security regression tests for the Grok usage collector, ported from the
-// Python test suite that shipped with calmasacow/omarchy-grok-usage. Verifies
-// the redirect / SSRF protections and the file-trust rules survive the
-// JavaScript rewrite.
+// Security regression tests for the Grok usage collector. Verifies the
+// redirect / SSRF protections and the file-trust rules on auth/cache reads.
 //
 // Run with: node test/collector.test.js
 
@@ -187,40 +185,6 @@ test("isSafeAgentId", function() {
   assert.strictEqual(M.isSafeAgentId("a".repeat(65)), false);
 });
 
-// ------------------------------------------------------------ session scan
-
-test("scanSessions skips symlinked updates.jsonl", function() {
-  var root = tmpdir();
-  var real = path.join(root, "real");
-  fs.mkdirSync(real);
-  fs.writeFileSync(path.join(real, "updates.jsonl"), "{}\n");
-  var linked = path.join(root, "linked");
-  fs.mkdirSync(linked);
-  fs.symlinkSync(path.join(real, "updates.jsonl"), path.join(linked, "updates.jsonl"));
-  assert.strictEqual(M.scanSessions(root).totalPrompts, 0);
-  fs.rmSync(root, { recursive: true, force: true });
-});
-
-test("scanSessions counts turn_completed tokens", function() {
-  var root = tmpdir();
-  var sess = path.join(root, "s1");
-  fs.mkdirSync(sess);
-  fs.writeFileSync(path.join(sess, "updates.jsonl"), [
-    JSON.stringify({ event_name: "turn_completed", timestamp: new Date().toISOString(),
-      usage: { inputTokens: 10, outputTokens: 5, cachedReadTokens: 2, cacheCreationTokens: 1 } }),
-    JSON.stringify({ event_name: "turn_completed", timestamp: new Date().toISOString(),
-      usage: { inputTokens: 1, outputTokens: 1 } })
-  ].join("\n") + "\n");
-  var stats = M.scanSessions(root);
-  assert.strictEqual(stats.totalPrompts, 2);
-  // bucket split: raw input = cache read + fresh input
-  var model = stats.modelUsage["grok-4.6-build"];
-  assert.ok(model, "model bucket present");
-  assert.strictEqual(model.inputTokens, 8 + 1);
-  assert.strictEqual(model.outputTokens, 6);
-  fs.rmSync(root, { recursive: true, force: true });
-});
-
 // ------------------------------------------------------------ billing parse
 
 test("centValue scales cents", function() {
@@ -250,6 +214,13 @@ test("parseLimits and parseBalance read the credits config", function() {
   assert.strictEqual(balance.remaining, 5);
 });
 
+test("parseLimits maps used/cap without a period type", function() {
+  var limits = M.parseLimits({ used: 100, monthlyLimit: 1000 });
+  assert.strictEqual(limits.length, 1);
+  assert.strictEqual(limits[0].title, "Monthly");
+  assert.strictEqual(limits[0].percent, 0.1);
+});
+
 test("jwtTierLabel decodes the tier claim", function() {
   var header = Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url");
   var payload = Buffer.from(JSON.stringify({ tier: "4" })).toString("base64url");
@@ -277,16 +248,22 @@ test("oauthLogin skips api-key entries", function() {
 // ------------------------------------------------------------ record shape
 
 test("buildRecord shape matches the panel contract", function() {
-  var stats = M.emptyStats();
-  stats.totalPrompts = 3;
-  var record = M.buildRecord(stats, { limits: [{ label: "Weekly limit", title: "Weekly", percent: 0.1, resetsAt: "" }], balance: null, tierLabel: "SuperGrok", usageStatusText: "", authHelpText: "" });
+  var record = M.buildRecord(M.emptyStats(), {
+    limits: [{ label: "Weekly limit", title: "Weekly", percent: 0.1, resetsAt: "" }],
+    balance: null,
+    tierLabel: "SuperGrok",
+    usageStatusText: "",
+    authHelpText: ""
+  });
   assert.strictEqual(record.id, "grok");
   assert.strictEqual(record.name, "Grok");
-  assert.strictEqual(record.hasLocalStats, true);
-  assert.strictEqual(record.hasPromptStats, true);
+  assert.strictEqual(record.hasLocalStats, false);
+  assert.strictEqual(record.hasPromptStats, false);
+  assert.strictEqual(record.scope, "account");
   assert.strictEqual(record.ready, true);
-  assert.strictEqual(record.totalPrompts, 3);
-  assert.ok(Array.isArray(record.recentDays) && record.recentDays.length === 7);
+  assert.strictEqual(record.totalPrompts, 0);
+  assert.ok(Array.isArray(record.recentDays) && record.recentDays.length === 0);
+  assert.strictEqual(record.limits.length, 1);
 });
 
 if (failed) {
